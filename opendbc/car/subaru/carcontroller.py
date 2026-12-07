@@ -1,6 +1,8 @@
+import math
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, make_tester_present_msg
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, DT_CTRL, Bus, make_tester_present_msg
+from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
@@ -10,6 +12,115 @@ from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarController
 # involves the total steering angle change rather than rate, but these limits work well for now
 MAX_STEER_RATE = 25  # deg/s
 MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
+
+LONG_STEP = 5  # ES_Distance/ES_Brake/ES_Status go out at 20 Hz
+
+# EyeSight-like hand-off between throttle and brake, per 20 Hz frame (measured from stock EyeSight)
+COAST_HYST = 0.05             # m/s^2 hysteresis around the coast point
+BRAKE_START_MARGIN = 0.1      # m/s^2 below the coast point before the brake is pre-filled
+THROTTLE_RATE = 100           # throttle step limit in throttle mode (EyeSight: within about +-50, max ~130)
+BRAKE_PREFILL_RATE = 5        # EyeSight ramps 0 -> 20 at 5/frame
+BRAKE_RATE = 15               # brake step limit above the prefill
+THROTTLE_HOLD_FRAMES = 8      # EyeSight holds 1818 ~0.4 s before dropping to 808 at brake onset
+ENGINE_BRAKE_HOLD_FRAMES = 2  # and holds 808 ~0.1 s after brake release before stepping back to 1818
+HARD_BRAKE_ACCEL = -1.5       # below this, skip the throttle hold and brake right away
+FAST_BRAKE_ACCEL = -2.5       # and below this, also build brake pressure 2x faster (4x from -1.5 felt and sounded harsh)
+# at a crawl in drive the CVT creeps forward, which the maps (fit on highway data) don't know about.
+# without this, a gentle decel request at a red light never got the car under should_stop's 0.3 m/s
+# and it crept along at ~0.5 m/s. Measured on a Crosstrek as the brake shortfall vs the at-speed fit
+CREEP_SPEED_BP = [0.75, 1.25, 1.75, 2.5]
+CREEP_ACCEL_V = [0.6, 0.3, 0.1, 0.]
+LAUNCH_SPEED = 1.0           # m/s
+
+
+def interp_2d(x, y, x_bp, y_bp, table):
+  # linear in y between the two rows of table bracketing x
+  rows = [float(np.interp(y, y_bp, row)) for row in table]
+  return float(np.interp(x, x_bp, rows))
+
+
+class SubaruLongController:
+  """Turns an acceleration request into EyeSight-style Cruise_Throttle, Brake_Pressure and Cruise_RPM.
+
+  Runs at 20 Hz. accel_net is the requested acceleration plus g*sin(pitch), which is what
+  EyeSight's commands follow (it compensates grade)."""
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.throttle_mode = True
+    self.throttle = CarControllerParams.THROTTLE_INACTIVE
+    self.brake = 0
+    self.hold_frames = 0
+
+  def update(self, accel_net, v_ego):
+    P = CarControllerParams
+    v = max(v_ego, 0.)
+    accel_net -= float(np.interp(v, CREEP_SPEED_BP, CREEP_ACCEL_V))
+    a_coast = float(np.interp(v, P.THROTTLE_SPEED_BP, P.COAST_ACCEL_V))
+
+    # throttle mode vs coast/brake mode, with hysteresis
+    if self.throttle_mode and accel_net < a_coast - COAST_HYST:
+      self.throttle_mode = False
+      self.hold_frames = 0
+    elif not self.throttle_mode and accel_net > a_coast + COAST_HYST:
+      self.throttle_mode = True
+      self.hold_frames = 0
+
+    if self.throttle_mode:
+      # release the brake first: ramp down to the prefill, then 20 -> 0 in one frame
+      if self.brake > P.BRAKE_PREFILL:
+        # from a stop, let go of the hold pressure quickly or the launch lags ~1.5 s
+        release_rate = BRAKE_RATE * 4 if v < LAUNCH_SPEED else BRAKE_RATE
+        self.brake = max(self.brake - release_rate, P.BRAKE_PREFILL)
+      else:
+        self.brake = 0
+
+      if self.brake > 0:
+        throttle = P.THROTTLE_ENGINE_BRAKE
+      elif self.throttle == P.THROTTLE_ENGINE_BRAKE and self.hold_frames < ENGINE_BRAKE_HOLD_FRAMES:
+        self.hold_frames += 1
+        throttle = P.THROTTLE_ENGINE_BRAKE
+      else:
+        # throttle rises from 1818 at the coast point to the hold-speed value at 0 and up from there
+        rows = [float(np.interp(accel_net, [a_c] + P.THROTTLE_ACCEL_BP, [P.THROTTLE_INACTIVE] + row))
+                for a_c, row in zip(P.COAST_ACCEL_V, P.THROTTLE_LOOKUP_V, strict=True)]
+        target = float(np.interp(v, P.THROTTLE_SPEED_BP, rows))
+        last = max(self.throttle, P.THROTTLE_INACTIVE)
+        throttle = float(np.clip(target, last - THROTTLE_RATE, last + THROTTLE_RATE))
+    else:
+      hard = accel_net < HARD_BRAKE_ACCEL
+      # throttle ramps down to 1818, holds there ~0.4 s, then drops to 808
+      if self.throttle > P.THROTTLE_INACTIVE and not hard:
+        throttle = max(self.throttle - THROTTLE_RATE, P.THROTTLE_INACTIVE)
+      elif self.throttle == P.THROTTLE_INACTIVE and self.hold_frames < THROTTLE_HOLD_FRAMES and not hard:
+        self.hold_frames += 1
+        throttle = P.THROTTLE_INACTIVE
+      else:
+        throttle = P.THROTTLE_ENGINE_BRAKE
+
+      # brake: prefill once a bit below the coast point, and only add real pressure once at engine braking throttle
+      if accel_net < a_coast - BRAKE_START_MARGIN:
+        brake_target = max(P.BRAKE_PER_ACCEL * -accel_net + P.BRAKE_OFFSET, P.BRAKE_PREFILL)
+        if throttle != P.THROTTLE_ENGINE_BRAKE:
+          brake_target = P.BRAKE_PREFILL
+      else:
+        brake_target = 0.
+
+      if self.brake < P.BRAKE_PREFILL and not hard:
+        self.brake = min(self.brake + BRAKE_PREFILL_RATE, brake_target)
+      elif brake_target <= P.BRAKE_PREFILL and self.brake <= P.BRAKE_PREFILL:
+        self.brake = brake_target
+      else:
+        self.brake = float(np.clip(brake_target, self.brake - BRAKE_RATE, self.brake + (BRAKE_RATE * 2 if accel_net < FAST_BRAKE_ACCEL else BRAKE_RATE)))
+
+    # the panda's limit follows the lowest recent wheel speed, so stay a little under it while accelerating
+    throttle_max = float(np.interp(v - 0.5, P.THROTTLE_MAX_SPEED_BP, P.THROTTLE_MAX_V))
+    self.throttle = int(round(np.clip(throttle, P.THROTTLE_MIN, throttle_max)))
+    self.brake = int(round(np.clip(self.brake, P.BRAKE_MIN, P.BRAKE_MAX)))
+    rpm = interp_2d(v, accel_net, P.RPM_SPEED_BP, P.RPM_ACCEL_BP, P.RPM_LOOKUP_V)
+    rpm = int(round(np.clip(rpm, P.RPM_MIN, P.RPM_MAX)))
+    return self.throttle, self.brake, rpm
 
 
 class CarController(CarControllerBase):
@@ -21,6 +132,11 @@ class CarController(CarControllerBase):
     self.steer_rate_counter = 0
 
     self.p = CarControllerParams(CP)
+    self.long_controller = SubaruLongController()
+    self.cruise_throttle = CarControllerParams.THROTTLE_INACTIVE
+    self.cruise_brake = CarControllerParams.BRAKE_MIN
+    self.cruise_rpm = CarControllerParams.RPM_MIN
+    self.pitch = FirstOrderFilter(0., 0.5, DT_CTRL)
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
 
   def update(self, CC, CS, now_nanos):
@@ -59,19 +175,22 @@ class CarController(CarControllerBase):
 
     # *** longitudinal ***
 
-    if CC.longActive:
-      apply_throttle = int(round(np.interp(actuators.accel, CarControllerParams.THROTTLE_LOOKUP_BP, CarControllerParams.THROTTLE_LOOKUP_V)))
-      apply_rpm = int(round(np.interp(actuators.accel, CarControllerParams.RPM_LOOKUP_BP, CarControllerParams.RPM_LOOKUP_V)))
-      apply_brake = int(round(np.interp(actuators.accel, CarControllerParams.BRAKE_LOOKUP_BP, CarControllerParams.BRAKE_LOOKUP_V)))
+    if len(CC.orientationNED) == 3:
+      self.pitch.update(CC.orientationNED[1])
 
-      # limit min and max values
-      cruise_throttle = np.clip(apply_throttle, CarControllerParams.THROTTLE_MIN, CarControllerParams.THROTTLE_MAX)
-      cruise_rpm = np.clip(apply_rpm, CarControllerParams.RPM_MIN, CarControllerParams.RPM_MAX)
-      cruise_brake = np.clip(apply_brake, CarControllerParams.BRAKE_MIN, CarControllerParams.BRAKE_MAX)
-    else:
-      cruise_throttle = CarControllerParams.THROTTLE_INACTIVE
-      cruise_rpm = CarControllerParams.RPM_MIN
-      cruise_brake = CarControllerParams.BRAKE_MIN
+    if self.frame % LONG_STEP == 0:
+      if CC.longActive:
+        # EyeSight's commands follow net (grade compensated) accel, uphill positive
+        accel_due_to_pitch = float(np.clip(math.sin(self.pitch.x) * ACCELERATION_DUE_TO_GRAVITY, -1.5, 1.5))
+        self.cruise_throttle, self.cruise_brake, self.cruise_rpm = self.long_controller.update(actuators.accel + accel_due_to_pitch,
+                                                                                               CS.out.vEgo)
+      else:
+        self.long_controller.reset()
+        self.cruise_throttle = CarControllerParams.THROTTLE_INACTIVE
+        self.cruise_brake = CarControllerParams.BRAKE_MIN
+        self.cruise_rpm = CarControllerParams.RPM_MIN
+
+    cruise_throttle, cruise_brake, cruise_rpm = self.cruise_throttle, self.cruise_brake, self.cruise_rpm
 
     # *** alerts and pcm cancel ***
     if self.CP.flags & SubaruFlags.PREGLOBAL:
@@ -106,7 +225,7 @@ class CarController(CarControllerBase):
           can_sends.append(subarucan.create_es_infotainment(self.packer, self.frame // 10, CS.es_infotainment_msg, hud_control.visualAlert))
 
       if self.CP.openpilotLongitudinalControl:
-        if self.frame % 5 == 0:
+        if self.frame % LONG_STEP == 0:
           can_sends.append(subarucan.create_es_status(self.packer, self.frame // 5, CS.es_status_msg,
                                                       self.CP.openpilotLongitudinalControl, CC.longActive, cruise_rpm))
 
@@ -114,7 +233,8 @@ class CarController(CarControllerBase):
                                                      self.CP.openpilotLongitudinalControl, CC.longActive, cruise_brake))
 
           can_sends.append(subarucan.create_es_distance(self.packer, self.frame // 5, CS.es_distance_msg, 0, pcm_cancel_cmd,
-                                                        self.CP.openpilotLongitudinalControl, cruise_brake > 0, cruise_throttle))
+                                                        self.CP.openpilotLongitudinalControl, cruise_brake > CarControllerParams.BRAKE_PREFILL,
+                                                        cruise_throttle))
       else:
         if pcm_cancel_cmd:
           if not (self.CP.flags & SubaruFlags.HYBRID):
