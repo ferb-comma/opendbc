@@ -41,49 +41,35 @@ class CarControllerParams:
 
   BRAKE_MIN = 0
   BRAKE_MAX = 475               # about -3.5 m/s^2 on flat ground
-  BRAKE_PREFILL = 20             # EyeSight holds this while coasting/at brake onset; adds almost no decel
 
   RPM_MIN = 0
   RPM_MAX = 3600
 
-  # The maps below are the median commands stock EyeSight sends against the net acceleration it gets
-  # (G_Sensor.Longitudinal = aEgo + g*sin(pitch), ~0.65 s later for throttle and ~0.35 s for brake),
-  # measured on a Crosstrek (SUBARU_IMPREZA_2020): 3.9 h of EyeSight long, mostly highway. Stops and launches
-  # are not covered by that data.
-
-  # throttle rows, by speed (m/s)
-  THROTTLE_SPEED_BP = [3., 7.5, 12.5, 17.5, 22.5, 27.5, 35.]
-  # net accel (m/s^2) below which EyeSight leaves throttle mode and coasts at THROTTLE_ENGINE_BRAKE, by speed.
-  # It is about the decel engine braking + drag gives at that speed
-  COAST_ACCEL_V = [-0.1, -0.1, -0.13, -0.15, -0.2, -0.27, -0.38]
-  # net accel breakpoints after the coast point, and throttle at each [speed row][accel]
-  THROTTLE_ACCEL_BP = [0., 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 1.5]
-  THROTTLE_LOOKUP_V = [
-    [1870, 2063, 2195, 2208, 2270, 2373, 2466, 2500],  # 3 m/s
-    [1880, 2156, 2258, 2329, 2432, 2654, 2760, 2850],  # 7.5 m/s
-    [1980, 2307, 2427, 2578, 2710, 2914, 3182, 3300],  # 12.5 m/s
-    [2115, 2514, 2618, 2764, 2989, 3209, 3366, 3500],  # 17.5 m/s
-    [2357, 2719, 2892, 3088, 3277, 3495, 3520, 3600],  # 22.5 m/s
-    [2490, 2952, 3138, 3300, 3410, 3544, 3580, 3650],  # 27.5 m/s
-    [2691, 3089, 3211, 3339, 3444, 3522, 3600, 3700],  # 35 m/s
-  ]
-
-  # brake pressure is linear in net accel and doesn't depend on speed above a crawl:
-  # pressure = BRAKE_PER_ACCEL * -accel + BRAKE_OFFSET, fit on a Crosstrek's maneuver reports (-0.4 to -3.7 m/s^2)
+  # brake pressure is linear in net accel and doesn't depend on speed above a crawl.
+  # Fit on a Crosstrek's maneuver reports (-0.4 to -3.7 m/s^2)
   BRAKE_PER_ACCEL = 140.
   BRAKE_OFFSET = -16.
 
-  # Cruise_RPM is a CVT engine rpm target; EyeSight's tracks Transmission.RPM ~0.35 s later (R^2 0.99)
-  RPM_SPEED_BP = THROTTLE_SPEED_BP
-  RPM_ACCEL_BP = [-0.4, 0., 0.4, 0.8, 1.2]
+  # The maps are the median commands stock EyeSight sends against the net acceleration it gets
+  # (aEgo + g*sin(pitch), ~0.65 s later for throttle and ~0.35 s for brake), from 3.9 h of EyeSight long
+  # on a Crosstrek (SUBARU_IMPREZA_2020), mostly highway
+  LONG_SPEED_BP = [3., 12.5, 22.5, 35.]  # m/s
+
+  THROTTLE_ACCEL_BP = [0., 0.1, 0.5, 1.0, 1.5]  # m/s^2
+  THROTTLE_LOOKUP_V = [
+    [1870, 2063, 2270, 2466, 2500],
+    [1980, 2307, 2710, 3182, 3300],
+    [2357, 2719, 3277, 3520, 3600],
+    [2691, 3089, 3444, 3600, 3700],
+  ]
+
+  # Cruise_RPM is a CVT rpm target, Transmission.RPM follows it ~0.35 s later
+  RPM_ACCEL_BP = [-0.4, 0., 0.4, 0.8, 1.2]  # m/s^2
   RPM_LOOKUP_V = [
-    [1028, 1045, 1088, 1201, 1249],  # 3 m/s
-    [1196, 1180, 1270, 1544, 1703],  # 7.5 m/s
-    [1213, 1297, 1559, 1795, 2025],  # 12.5 m/s
-    [1363, 1426, 1860, 2125, 2633],  # 17.5 m/s
-    [1550, 1624, 1974, 2726, 3000],  # 22.5 m/s
-    [1833, 1867, 2451, 3147, 3400],  # 27.5 m/s
-    [2179, 2268, 2994, 3600, 3600],  # 35 m/s
+    [1028, 1045, 1088, 1201, 1249],
+    [1213, 1297, 1559, 1795, 2025],
+    [1550, 1624, 1974, 2726, 3000],
+    [2179, 2268, 2994, 3600, 3600],
   ]
 
 
