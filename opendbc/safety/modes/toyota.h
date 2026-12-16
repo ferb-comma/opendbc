@@ -178,9 +178,9 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
     .type = TorqueMotorLimited,
 
     // the EPS faults when the steering angle rate is above a certain threshold for too long. to prevent this,
-    // we allow setting STEER_REQUEST bit to 0 while maintaining the requested torque value for a single frame
+    // we allow setting STEER_REQUEST bit to 0 while maintaining the requested torque value for two consecutive frames
     .min_valid_request_frames = 17,
-    .max_invalid_request_frames = 1,
+    .max_invalid_request_frames = 2,
     .min_valid_request_rt_interval = 162000,  // 162ms; a ~10% buffer on cutting every 18 frames
     .has_steer_req_tolerance = true,
   };

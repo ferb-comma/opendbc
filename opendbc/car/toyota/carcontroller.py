@@ -28,6 +28,7 @@ MAX_PITCH_COMPENSATION = 1.5  # m/s^2
 # EPS faults if you apply torque while the steering rate is above 100 deg/s for too long
 MAX_STEER_RATE = 100  # deg/s
 MAX_STEER_RATE_FRAMES = 17  # tx control frames needed before torque can be cut
+MAX_STEER_RATE_CONSECUTIVE_FRAMES = 2  # the EPS can miss a single frame
 
 # EPS allows user torque above threshold for 50 frames before permanently faulting
 MAX_USER_TORQUE = 500
@@ -107,7 +108,8 @@ class CarController(CarControllerBase):
 
     # >100 degree/sec steering fault prevention
     self.steer_rate_counter, apply_steer_req = common_fault_avoidance(abs(CS.out.steeringRateDeg) >= MAX_STEER_RATE, lat_active,
-                                                                      self.steer_rate_counter, MAX_STEER_RATE_FRAMES)
+                                                                      self.steer_rate_counter, MAX_STEER_RATE_FRAMES,
+                                                                      MAX_STEER_RATE_CONSECUTIVE_FRAMES)
 
     if not lat_active:
       apply_torque = 0

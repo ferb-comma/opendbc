@@ -137,7 +137,7 @@ class TestToyotaSafetyTorque(TestToyotaSafetyBase, common.MotorTorqueSteeringSaf
 
   # Safety around steering req bit
   MIN_VALID_STEERING_FRAMES = 17
-  MAX_INVALID_STEERING_FRAMES = 1
+  MAX_INVALID_STEERING_FRAMES = 2
 
   @property
   def SAFETY_PARAM(self):
