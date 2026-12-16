@@ -16,6 +16,11 @@ DELPHI_MRR_RADAR_START_ADDR = 0x120
 DELPHI_MRR_RADAR_HEADER_ADDR = 0x174  # MRR_Header_SensorCoverage
 DELPHI_MRR_RADAR_MSG_COUNT = 64
 
+# CAN FD MRR: 22 messages of up to 7 detections each, every message sent each 20 Hz scan
+DELPHI_MRR_64_RADAR_MSG_COUNT = 22
+DELPHI_MRR_64_RADAR_TRIGGER_ADDR = 0x135  # MRR_Detection_022
+DELPHI_MRR_64_DETS_PER_MSG = 7
+
 DELPHI_MRR_RADAR_RANGE_COVERAGE = {0: 42, 1: 164, 2: 45, 3: 175}  # scan index to detection range (m)
 DELPHI_MRR_MIN_LONG_RANGE_DIST = 30  # meters
 DELPHI_MRR_CLUSTER_THRESHOLD = 5  # meters, lateral distance and relative velocity are weighted
@@ -89,6 +94,11 @@ def _create_delphi_mrr_radar_can_parser(CP) -> CANParser:
   return CANParser(RADAR.DELPHI_MRR, messages, CanBus(CP).radar)
 
 
+def _create_delphi_mrr_64_radar_can_parser(CP) -> CANParser:
+  messages = [(f"MRR_Detection_{i:03d}", 20) for i in range(1, DELPHI_MRR_64_RADAR_MSG_COUNT + 1)]
+  return CANParser(RADAR.DELPHI_MRR_64, messages, CanBus(CP).radar)
+
+
 class RadarInterface(RadarInterfaceBase):
   def __init__(self, CP):
     super().__init__(CP)
@@ -109,6 +119,12 @@ class RadarInterface(RadarInterfaceBase):
     elif self.radar == RADAR.DELPHI_MRR:
       self.rcp = _create_delphi_mrr_radar_can_parser(CP)
       self.trigger_msg = DELPHI_MRR_RADAR_HEADER_ADDR
+    elif self.radar == RADAR.DELPHI_MRR_64:
+      self.rcp = _create_delphi_mrr_64_radar_can_parser(CP)
+      self.trigger_msg = DELPHI_MRR_64_RADAR_TRIGGER_ADDR
+      self.mrr_64_keys = [(f"MRR_Detection_{i:03d}", f"{i:02d}_{j:02d}") for i in range(1, DELPHI_MRR_64_RADAR_MSG_COUNT + 1)
+                          for j in range(1, DELPHI_MRR_64_DETS_PER_MSG + 1)
+                          if f"CAN_DET_RANGE_{i:02d}_{j:02d}" in self.rcp.vl[f"MRR_Detection_{i:03d}"]]
     else:
       raise ValueError(f"Unsupported radar: {self.radar}")
 
@@ -121,6 +137,9 @@ class RadarInterface(RadarInterfaceBase):
       self._update_delphi_esr(rcp, updated_messages)
     elif self.radar == RADAR.DELPHI_MRR:
       if not self._update_delphi_mrr(rcp, ret):
+        return None
+    elif self.radar == RADAR.DELPHI_MRR_64:
+      if not self._update_delphi_mrr_64(rcp, ret):
         return None
 
     ret.points = list(self.pts.values())
@@ -213,6 +232,54 @@ class RadarInterface(RadarInterfaceBase):
     if headerScanIndex != 3:
       return False
 
+    self._cluster_points()
+    return True
+
+  def _update_delphi_mrr_64(self, rcp: CANParser, ret: structs.RadarData):
+    # No header message on CAN FD: every detection carries the scan index, and all of a scan's detections share it
+    scanIndex = int(rcp.vl["MRR_Detection_001"]["CAN_SCAN_INDEX_2LSB_01_01"])
+
+    # In reverse, the radar continually sends the last messages. Mark this as invalid
+    if (self.prev_headerScanIndex + 1) % 4 != scanIndex:
+      self.radar_unavailable_cnt += 1
+    else:
+      self.radar_unavailable_cnt = 0
+    self.prev_headerScanIndex = scanIndex
+
+    if self.radar_unavailable_cnt >= 5:
+      self.pts.clear()
+      self.points.clear()
+      self.clusters.clear()
+      ret.errors.radarUnavailableTemporary = True
+      return True
+
+    # A scan pair is a short range scan (0 or 2) then a long range one (1 or 3). At 20 Hz per scan,
+    # publishing every pair gives 10 Hz; publishing only the (2, 3) pair like the CAN MRR would be 5 Hz
+    if scanIndex in (0, 2):
+      self.points = []
+
+    for msg_name, k in self.mrr_64_keys:
+      msg = rcp.vl[msg_name]
+      if msg[f"CAN_SCAN_INDEX_2LSB_{k}"] != scanIndex or not msg[f"CAN_DET_VALID_LEVEL_{k}"]:
+        continue
+
+      # Long range measurement mode is more sensitive and can detect the road surface
+      dist = msg[f"CAN_DET_RANGE_{k}"]
+      if scanIndex in (1, 3) and dist < DELPHI_MRR_MIN_LONG_RANGE_DIST:
+        continue
+
+      azimuth = msg[f"CAN_DET_AZIMUTH_{k}"]
+      dRel = cos(azimuth) * dist
+      yRel = sin(azimuth) * dist  # azimuth is positive to the left here, the opposite of the CAN MRR
+      self.points.append([dRel, yRel * 2, msg[f"CAN_DET_RANGE_RATE_{k}"] * 2])
+
+    if scanIndex not in (1, 3):
+      return False
+
+    self._cluster_points()
+    return True
+
+  def _cluster_points(self):
     # Cluster points from this cycle against the centroids from the previous cycle
     prev_keys = [[p.dRel, p.yRel * 2, p.vRel * 2] for p in self.clusters]
     labels = cluster_points(prev_keys, self.points, DELPHI_MRR_CLUSTER_THRESHOLD)
@@ -252,5 +319,3 @@ class RadarInterface(RadarInterfaceBase):
       del self.pts[idx]
 
     self.points = []
-
-    return True
